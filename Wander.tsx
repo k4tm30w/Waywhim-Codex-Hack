@@ -13,6 +13,8 @@ export type Wander = {
   error: string;
   /** Stop the agent's current reply locally and tell the agent the user is active. */
   interrupt: () => void;
+  /** Current mic input level from the audio hook (0 when unavailable). */
+  micLevel: number;
   output: ReactNode;
 };
 
@@ -29,6 +31,7 @@ const connectTimeoutMs = 12_000;
 const responseTimeoutMs = 25_000;
 const greetingFallbackMs = 9_000;
 const playbackSettleMs = 1_100;
+const activityThrottleMs = 250;
 
 // Short topical labels for each stop, matching the guide's framing.
 const labels = ['1843 racecourse', '1930s amusement park'];
@@ -94,7 +97,10 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
   const fail = useRef<((message: string) => void) | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
-  const interruptRef = useRef<() => void>(() => {});
+  // `manual` is true for the on-screen control; false for automatic barge-in from the audio hook.
+  const interruptRef = useRef<(manual: boolean) => void>(() => {});
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
 
   const onChunk = useCallback((base64: string) => {
     const ws = socket.current;
@@ -115,7 +121,12 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
 
   // Without an agent id, never start the mic or open a socket.
   const audioEnabled = configured && active && !halted;
-  const audio = useWanderAudio(audioEnabled, muted, onChunk, onAudioError);
+  // Confident human speech over the speaker: stop playback right away and tell the agent.
+  const onBargeIn = useCallback(() => {
+    if (!activeRef.current || mutedRef.current) return;
+    interruptRef.current(false);
+  }, []);
+  const audio = useWanderAudio(audioEnabled, muted, onChunk, onAudioError, onBargeIn);
   const audioRef = useRef(audio);
   audioRef.current = audio;
   const speakingRef = useRef(audio.speaking);
@@ -147,6 +158,10 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
     let closed = false;
     let connected = false;
     let lastInterruptId = -1;
+    // Local interrupt (manual or barge-in): drop the interrupted reply until the user's transcript or a new reply.
+    let barred = false;
+    let barId = -1;
+    let lastActivityAt = 0;
     let lastAudioId = -1;
     let lastAudioAt = 0;
     let agentHeard = false;
@@ -235,17 +250,22 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
       if (send({ type: 'user_message', text: request })) { sentMessages.push(normalize(request)); newTurn(); awaitResponse(); }
     }, 300);
 
-    const dropAudio = () => {
-      lastInterruptId = Math.max(lastInterruptId, lastAudioId);
+    interruptRef.current = manual => {
+      // Barge-in only matters while the agent is (or was just) audible; ignore it otherwise.
+      if (!manual && !speakingRef.current && Date.now() - lastAudioAt > playbackSettleMs) return;
+      // Clear playback first, even if the socket is already gone.
       try { audioRef.current.clear(); } catch {}
-    };
-    interruptRef.current = () => {
       if (closed) return;
-      dropAudio();
+      barred = true;
+      barId = Math.max(barId, lastAudioId);
       userSpoke = true;
       newTurn();
-      send({ type: 'user_activity' });
+      const now = Date.now();
+      if (manual || now - lastActivityAt >= activityThrottleMs) {
+        if (send({ type: 'user_activity' })) lastActivityAt = now;
+      }
     };
+    const unbar = () => { barred = false; };
 
     // True when a transcript is the server echoing the app's own user_message (whole or a streamed prefix).
     const isEcho = (said: string) => {
@@ -290,9 +310,17 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
         }
         case 'audio': {
           const ev = data.audio_event ?? {};
-          const id = Number(ev.event_id ?? lastAudioId);
-          if (Number.isFinite(id) && id <= lastInterruptId) break;
-          if (Number.isFinite(id)) lastAudioId = Math.max(lastAudioId, id);
+          const raw = ev.event_id;
+          const id = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+          const hasId = Number.isFinite(id);
+          // Reply the server already marked as interrupted.
+          if (hasId && id <= lastInterruptId) break;
+          // Locally interrupted reply: only a strictly newer event id lifts the bar.
+          if (barred) {
+            if (hasId && id > barId) unbar();
+            else break;
+          }
+          if (hasId) lastAudioId = Math.max(lastAudioId, id);
           const chunk: unknown = ev.audio_base_64;
           if (typeof chunk === 'string' && chunk.length) {
             agentHeard = true;
@@ -307,6 +335,8 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
         }
         case 'agent_response': {
           const reply: unknown = data.agent_response_event?.agent_response;
+          // While barred this text belongs to the interrupted reply, which was never fully spoken.
+          if (barred) break;
           if (typeof reply === 'string' && reply.trim()) {
             agentHeard = true;
             lastAudioAt = Math.max(lastAudioAt, Date.now());
@@ -318,13 +348,14 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
           break;
         }
         case 'agent_response_correction': {
+          // The corrected text is what was actually spoken before an interruption.
           const fixed: unknown = data.agent_response_correction_event?.corrected_agent_response;
-          if (typeof fixed === 'string') setText(fixed.trim());
+          if (typeof fixed === 'string' && fixed.trim()) setText(fixed.trim());
           break;
         }
         case 'agent_chat_response_part': {
           const part = data.text_response_part ?? {};
-          if (typeof part.text === 'string' && part.text) { agentActive(); streamCaption(part.text, 'parts'); }
+          if (!barred && typeof part.text === 'string' && part.text) { agentActive(); streamCaption(part.text, 'parts'); }
           break;
         }
         case 'tentative_user_transcript': {
@@ -337,6 +368,7 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
           if (typeof said === 'string' && said.trim() && !isEcho(said)) {
             userSpoke = true;
             setTranscript(said.trim());
+            unbar();
             newTurn();
             awaitResponse();
           }
@@ -347,6 +379,8 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
           if (Number.isFinite(id)) lastInterruptId = Math.max(lastInterruptId, id);
           else lastInterruptId = Math.max(lastInterruptId, lastAudioId);
           userSpoke = true;
+          // Server stopped the old reply; its id filter takes over, and later audio is a new reply.
+          unbar();
           newTurn();
           try { audioRef.current.clear(); } catch {}
           break;
@@ -398,10 +432,22 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
     } catch {}
   }, [stop, status]);
 
-  const interrupt = useCallback(() => { interruptRef.current(); }, []);
+  // On unmute, nudge the agent that the user is back so it listens instead of timing out.
+  const lastMuted = useRef(muted);
+  useEffect(() => {
+    const was = lastMuted.current;
+    lastMuted.current = muted;
+    if (!was || muted) return;
+    const ws = socket.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !initiated.current) return;
+    try { ws.send(JSON.stringify({ type: 'user_activity' })); } catch {}
+  }, [muted]);
+
+  const interrupt = useCallback(() => { interruptRef.current(true); }, []);
+  const micLevel = typeof audio.micLevel === 'number' && Number.isFinite(audio.micLevel) ? audio.micLevel : 0;
 
   if (!configured) {
-    return { phase: active ? 'error' : 'off', text: '', transcript: '', error: active ? configMessage : '', interrupt, output: audio.output };
+    return { phase: active ? 'error' : 'off', text: '', transcript: '', error: active ? configMessage : '', interrupt, micLevel: 0, output: audio.output };
   }
 
   let phase: WanderPhase;
@@ -412,5 +458,5 @@ export function useWander(active: boolean, stop: number, muted: boolean): Wander
   else if (thinking) phase = 'thinking';
   else phase = 'listening';
 
-  return { phase, text, transcript, error, interrupt, output: audio.output };
+  return { phase, text, transcript, error, interrupt, micLevel: active ? micLevel : 0, output: audio.output };
 }

@@ -17,15 +17,22 @@ const PRE_ROLL = Math.round(0.5 * RATE);
 const LEVEL_MS = 20; // reference envelope resolution
 const REF_BACK_MS = 650; // output + capture latency the echo may lag by
 const REF_AHEAD_MS = 100; // estimate may run late
-const BARGE_MARGIN = 1.6; // above the 90th-percentile echo prediction (~4 dB)
+// Above the 90th-percentile echo prediction: ~3 dB for weak echo, ~4 dB once the
+// learned speaker->mic coupling is strong (speakerphone at volume).
+const BARGE_MARGIN_LOW = 1.4;
+const BARGE_MARGIN_HIGH = 1.6;
+const STRONG_COUPLING = 0.35;
 const BARGE_WINDOW = 25; // frames (500 ms)
-const BARGE_VOICED = 6; // voiced frames in window (120 ms of speech)
+const BARGE_VOICED = 5; // voiced frames in window (100 ms of speech)
 const BARGE_RELEASE = Math.round(0.9 * RATE);
-const COUPLING_START = 1.0; // conservative until learned
+const COUPLING_START = 0.7; // conservative until learned
 const WARMUP_FRAMES = 75; // ~1.5 s of guide audio to learn the echo before allowing barge-in
 const LAG_SPAN_MS = 40; // reference window half-width once the echo delay is known
 const LAG_HISTORY = 150; // echo-only frames kept for delay estimation (~3 s)
 const LAG_MIN_CORRELATION = 0.5;
+const FLOOR = 0.005; // absolute speech floor (quiet microphones)
+const LEVEL_INTERVAL_MS = 166; // micLevel updates at most ~6 fps
+const STATE_VERSION = 3; // bump when ref shapes change (fast refresh keeps old refs)
 const MAX_PENDING = 400; // chunks waiting for the sink (~40 s at 100 ms)
 const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -178,34 +185,9 @@ const SINK_HTML = `<!DOCTYPE html><html><head><meta name="viewport" content="wid
 true;
 </script></body></html>`;
 
-export function useWanderAudio(
-  enabled: boolean,
-  muted: boolean,
-  onChunk: (base64: string) => void,
-  onError: (message: string) => void,
-): { output: ReactNode; ready: boolean; play: (base64: string) => void; clear: () => void; speaking: boolean } {
-  const [micReady, setMicReady] = useState(false);
-  const [sinkReady, setSinkReady] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
-  const [sinkKey, setSinkKey] = useState(0);
-
-  const onChunkRef = useRef(onChunk);
-  const onErrorRef = useRef(onError);
-  const mutedRef = useRef(muted);
-  const enabledRef = useRef(enabled);
-  onChunkRef.current = onChunk;
-  onErrorRef.current = onError;
-  enabledRef.current = enabled;
-
-  const webRef = useRef<WebView<unknown> | null>(null);
-  // On detach (unmount, remount, disable) silence the page before it goes away.
-  const attachWeb = useCallback((instance: WebView<unknown> | null) => {
-    if (!instance && webRef.current) {
-      try { webRef.current.injectJavaScript('window.__w&&window.__w.clear(-1);true;'); } catch {}
-    }
-    webRef.current = instance;
-  }, []);
-  const sink = useRef({
+function makeSink() {
+  return {
+    v: STATE_VERSION,
     ready: false,
     seq: 0,
     pending: [] as string[],
@@ -217,9 +199,13 @@ export function useWanderAudio(
     failures: 0,
     speaking: false,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
-  });
-  // Capture state is shared so mute/clear can wipe it from outside the effect.
-  const capture = useRef({
+  };
+}
+
+// Capture state is shared so mute/clear can wipe it from outside the effect.
+function makeCapture() {
+  return {
+    v: STATE_VERSION,
     out: new Int16Array(CHUNK),
     outLength: 0,
     frame: new Float32Array(FRAME),
@@ -240,8 +226,68 @@ export function useWanderAudio(
     rsPos: 0,
     rsPrev: 0,
     lp: 0,
-  });
+    announced: false, // onBargeIn already fired for this playback
+  };
+}
+
+export function useWanderAudio(
+  enabled: boolean,
+  muted: boolean,
+  onChunk: (base64: string) => void,
+  onError: (message: string) => void,
+  onBargeIn?: () => void,
+): {
+  output: ReactNode; ready: boolean; play: (base64: string) => void; clear: () => void;
+  speaking: boolean; micLevel: number;
+} {
+  const [micReady, setMicReady] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [sinkReady, setSinkReady] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [sinkKey, setSinkKey] = useState(0);
+
+  const onChunkRef = useRef(onChunk);
+  const onErrorRef = useRef(onError);
+  const onBargeInRef = useRef(onBargeIn);
+  onBargeInRef.current = onBargeIn;
+  const mutedRef = useRef(muted);
+  const enabledRef = useRef(enabled);
+  onChunkRef.current = onChunk;
+  onErrorRef.current = onError;
+  enabledRef.current = enabled;
+
+  const webRef = useRef<WebView<unknown> | null>(null);
+  // On detach (unmount, remount, disable) silence the page before it goes away.
+  const attachWeb = useCallback((instance: WebView<unknown> | null) => {
+    if (!instance && webRef.current) {
+      try { webRef.current.injectJavaScript('window.__w&&window.__w.clear(-1);true;'); } catch {}
+    }
+    webRef.current = instance;
+  }, []);
+  const sink = useRef(makeSink());
+  if ((sink.current as { v?: number }).v !== STATE_VERSION) sink.current = makeSink();
+  const capture = useRef(makeCapture());
+  if ((capture.current as { v?: number }).v !== STATE_VERSION) capture.current = makeCapture();
+  const level = useRef({ value: 0, sentAt: 0, peak: 0 });
   const failed = useRef(false);
+
+  // Visual input level, 0..1 on a -60..-12 dBFS scale, throttled to ~6 fps.
+  const publishLevel = useCallback((rms: number, force = false) => {
+    const l = level.current;
+    const db = rms > 0 ? 20 * Math.log10(rms) : -100;
+    const v = Math.max(0, Math.min(1, (db + 60) / 48));
+    l.peak = Math.max(l.peak, v);
+    const now = Date.now();
+    if (!force && now - l.sentAt < LEVEL_INTERVAL_MS) return;
+    const next = force ? v : l.peak;
+    l.sentAt = now;
+    l.peak = 0;
+    const rounded = Math.round(next * 50) / 50;
+    if (rounded !== l.value) {
+      l.value = rounded;
+      setMicLevel(rounded);
+    }
+  }, []);
 
   const report = useCallback((message: string) => {
     if (failed.current || !enabledRef.current) return;
@@ -378,6 +424,14 @@ export function useWanderAudio(
         }
         if (!end) truncateRefs(now);
         s.playEnd = end;
+        if (message.state && message.state !== 'running') {
+          // Nothing is audible while the context is suspended: never gate the mic on it.
+          s.playEnd = 0;
+          s.speakingUntil = 0;
+          truncateRefs(now);
+          refreshSpeaking();
+          return;
+        }
         s.speakingUntil = end;
         refreshSpeaking();
       }
@@ -393,7 +447,8 @@ export function useWanderAudio(
   useEffect(() => {
     mutedRef.current = muted;
     wipeCapture();
-  }, [muted, wipeCapture]);
+    if (muted) publishLevel(0, true);
+  }, [muted, wipeCapture, publishLevel]);
 
   // Sink watchdog.
   useEffect(() => {
@@ -437,6 +492,7 @@ export function useWanderAudio(
       setMicReady(false);
       setSinkReady(false);
       setSpeaking(false);
+      publishLevel(0, true);
       return;
     }
 
@@ -496,18 +552,25 @@ export function useWanderAudio(
       let energy = 0;
       for (let i = 0; i < frame.length; i++) energy += frame[i] * frame[i];
       const rms = Math.sqrt(energy / frame.length);
-      const speaker = time < sink.current.speakingUntil + ECHO_TAIL_MS;
-      const reference = c.lag >= 0
+      publishLevel(rms);
+      // Only audio that is actually playing can echo: no gating while the sink is not ready.
+      const audible = sink.current.ready;
+      const speaker = audible && time < sink.current.speakingUntil + ECHO_TAIL_MS;
+      const reference = !audible ? 0 : c.lag >= 0
         ? referenceAt(time - c.lag - LAG_SPAN_MS, time - c.lag + LAG_SPAN_MS)
         : referenceAt(time - REF_BACK_MS, time + REF_AHEAD_MS);
 
       if (!speaker && reference < 0.002) {
         if (rms < Math.max(0.012, c.noise * 2.5)) c.noise = c.noise * 0.97 + rms * 0.03;
         if (c.history.length) c.history = [];
-        if (c.voicedCount || c.barge || c.preRoll.length) {
+        // Gate reopening while the user is already talking: forward the held speech
+        // instead of dropping the start of a question that began during the echo tail.
+        if (!c.barge && c.voicedCount > 0 && c.preRoll.length) for (const part of c.preRoll) emitSamples(part);
+        if (c.voicedCount || c.barge || c.preRoll.length || c.announced) {
           c.flags.fill(0);
           c.voicedCount = 0;
           c.barge = false;
+          c.announced = false;
           c.preRoll = [];
           c.preRollSamples = 0;
         }
@@ -516,7 +579,7 @@ export function useWanderAudio(
       }
 
       const predicted = c.coupling * reference;
-      const threshold = Math.max(0.01, c.noise * 2.5, predicted * BARGE_MARGIN);
+      const threshold = Math.max(FLOOR, c.noise * 2, predicted * (c.coupling > STRONG_COUPLING ? BARGE_MARGIN_HIGH : BARGE_MARGIN_LOW));
       const voiced = rms >= threshold;
 
       // Learn speaker->mic coupling (90th-percentile tracker in log space) from frames
@@ -566,6 +629,10 @@ export function useWanderAudio(
         c.preRoll = [];
         c.preRollSamples = 0;
         for (const part of roll) emitSamples(part);
+        if (!c.announced && !mutedRef.current) {
+          c.announced = true;
+          try { onBargeInRef.current?.(); } catch {}
+        }
         return;
       }
       emitSamples(silenceFrame);
@@ -617,6 +684,7 @@ export function useWanderAudio(
       if (AppState.currentState !== 'active') return;
       if (mutedRef.current) {
         wipeCapture();
+        if (level.current.value !== 0) publishLevel(0, true);
         return;
       }
       if (!sampleRate || !channels) return;
@@ -647,6 +715,7 @@ export function useWanderAudio(
       capture.current.rsPrev = 0;
       capture.current.lp = 0;
       setMicReady(false);
+      publishLevel(0, true);
       const old = stream;
       const pending = startup;
       const wasStarted = started;
@@ -742,7 +811,7 @@ export function useWanderAudio(
       shutdown();
       clear();
     };
-  }, [enabled, clear, referenceAt, report, wipeCapture]);
+  }, [enabled, clear, publishLevel, referenceAt, report, wipeCapture]);
 
   const output = enabled ? (
     <View pointerEvents="none" style={styles.sink} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
@@ -765,7 +834,14 @@ export function useWanderAudio(
     </View>
   ) : null;
 
-  return { output, ready: enabled && micReady && sinkReady, play, clear, speaking: enabled && speaking };
+  return {
+    output,
+    ready: enabled && micReady && sinkReady,
+    play,
+    clear,
+    speaking: enabled && speaking,
+    micLevel: enabled && micReady && !muted ? micLevel : 0,
+  };
 }
 
 const styles = StyleSheet.create({

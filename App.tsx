@@ -35,9 +35,7 @@ import { DMSans_700Bold } from "@expo-google-fonts/dm-sans/700Bold";
 import Feather from "@expo/vector-icons/Feather";
 import Svg, { Path, Circle } from "react-native-svg";
 import { File, Paths } from "expo-file-system";
-import { useHandsFree } from "./HandsFree";
 import { useWander } from "./Wander";
-import Listening from "./Listening";
 import World from "./World";
 import CityMap from "./CityMap";
 import city from "./geo/little-india.json";
@@ -46,8 +44,6 @@ import {
   discoveries,
   intro,
   stops,
-  speak,
-  silence,
   turnDelta,
   turnText,
   wayfinding,
@@ -172,6 +168,57 @@ function liveCue(stop: number, text: string) {
       }
     }
   return best;
+}
+/** Compact, always-visible mic state with a live input meter (quantised, so it repaints rarely). */
+const MicStatus = React.memo(function MicStatus({
+  label,
+  live,
+  bars,
+}: {
+  label: string;
+  live: boolean;
+  bars: number;
+}) {
+  return (
+    <View
+      accessible
+      accessibilityLabel={label}
+      accessibilityLiveRegion="polite"
+      style={s.micStatus}
+    >
+      <Feather name={live ? "mic" : "mic-off"} size={15} color={live ? mint : muted} />
+      <View style={s.meter}>
+        {[0, 1, 2, 3, 4].map((i) => (
+          <View
+            key={i}
+            style={[
+              s.meterBar,
+              { height: 4 + i * 3 },
+              live && i < bars && { backgroundColor: mint },
+            ]}
+          />
+        ))}
+      </View>
+      <Text style={[s.small, { flex: 1 }]} numberOfLines={1}>
+        {label}
+      </Text>
+    </View>
+  );
+});
+/** Samples a fast-changing value at most every `ms` while `on`. */
+function useSampled(value: number, on: boolean, ms: number) {
+  const [sample, setSample] = useState(0);
+  const latest = useRef(value);
+  latest.current = value;
+  useEffect(() => {
+    if (!on) {
+      setSample(0);
+      return;
+    }
+    const timer = setInterval(() => setSample(latest.current), ms);
+    return () => clearInterval(timer);
+  }, [on, ms]);
+  return sample;
 }
 function journalFile(stopIndex: number) {
   return new File(Paths.document, `waywhim-find-${stopIndex}.txt`);
@@ -612,13 +659,8 @@ function Journal() {
     [progress, setProgress] = useState(0),
     [moving, setMoving] = useState(false),
     [time, setTime] = useState(0),
-    [line, setLine] = useState(0),
-    [playing, setPlaying] = useState(false),
-    [ended, setEnded] = useState(false),
-    [seek, setSeekRevision] = useState(0);
+    [line, setLine] = useState(0);
   const [panel, setPanel] = useState<"journal" | null>(null),
-    [listening, setListening] = useState(false),
-    [mic, setMic] = useState(false),
     [saved, setSaved] = useState<number[]>([]),
     [compass, setCompass] = useState(false),
     [replay, setReplay] = useState<number | null>(null),
@@ -639,69 +681,35 @@ function Journal() {
     distance = lengths.reduce((sum, length) => sum + length, 0),
     remaining = Math.ceil(distance * (1 - progress)),
     unlocked = travel && remaining <= 20;
-  const [consent, setConsent] = useState<"unknown" | "allowed" | "declined">(
-    "unknown",
-  );
-  const [mutedHandsFree, setMutedHandsFree] = useState(false);
   const [exitPrompt, setExitPrompt] = useState(false);
   const consentOffered = useRef(false);
-  // Wander is the default and only automatic guide. The phone never speaks unless the
-  // listener explicitly picks the local guide. Wander's mic starts only after consent.
-  const [guideMode, setGuideMode] = useState<"wander" | "local">("wander");
+  // Wander is the only guide voice. The phone never narrates on its own; without Wander the
+  // story is silent reading. Wander's mic starts only after consent.
   const [wanderConsent, setWanderConsent] = useState<
     "unknown" | "granted" | "muted"
   >("unknown");
-  // Why Wander is paused (failure, end, background). Cleared by Retry or a new stop.
+  // Why Wander is paused (failure, end, background, user ended). Cleared by Start/Retry or a new stop.
   const [wanderStop, setWanderStop] = useState("");
   const [liveMuted, setLiveMuted] = useState(false);
-  const local = guideMode === "local";
-  const wanderOn = !local && wanderConsent === "granted" && !wanderStop;
-  const wanderActive =
-    story && wanderOn && !panel && !listening && !exitPrompt;
+  const wanderOn = wanderConsent === "granted" && !wanderStop;
+  const wanderActive = story && wanderOn && !panel && !exitPrompt;
   const wander = useWander(wanderActive, n, liveMuted);
-  const handsFreeEnabled =
-    story &&
-    local &&
-    consent === "allowed" &&
-    !mutedHandsFree &&
-    !panel &&
-    !listening &&
-    !exitPrompt;
-  const handsFree = useHandsFree(handsFreeEnabled, n);
-  const busy =
-    handsFreeEnabled &&
-    ["listening", "thinking", "answering"].includes(handsFree.phase);
-  const guideInterrupted = useRef(false);
-  guideInterrupted.current = busy;
-  function offerHandsFree() {
-    Alert.alert(
-      "Ask questions hands-free?",
-      "During stories, your microphone listens for questions. Speech clips go over the local network to the demo Mac for transcription and are not saved. Headphones work best.",
-      [
-        { text: "Not now", onPress: () => setConsent("declined") },
-        {
-          text: "Enable hands-free",
-          onPress: () => {
-            setMutedHandsFree(false);
-            setConsent("allowed");
-          },
-        },
-      ],
-      { cancelable: false },
-    );
-  }
+  const micLive = wanderActive && !liveMuted && wander.phase !== "connecting";
+  const micLevel = useSampled(
+    (wander as { micLevel?: number }).micLevel ?? 0,
+    micLive,
+    160,
+  );
+  const meterBars = Math.round(Math.max(0, Math.min(1, micLevel)) * 5);
+  const userEnded = "Voice ended. Start Wander to talk again.";
   function startWander() {
-    if (handsFreeEnabled) handsFree.cancel();
-    silence();
-    setPlaying(false);
     setWanderConsent("granted");
     setWanderStop("");
-    setGuideMode("wander");
   }
   function askWanderConsent() {
     Alert.alert(
       "Start Wander?",
-      "Wander is a live voice guide you can talk with. While it is on, your microphone audio is streamed to ElevenLabs so Wander can hear and answer you. Headphones are recommended. You can mute the microphone or stop at any time.",
+      "Wander is a live voice guide you can talk with. While it is on, your microphone audio is streamed to ElevenLabs so Wander can hear and answer you. Headphones are recommended. You can mute the microphone or end the voice guide at any time.",
       [
         {
           text: "Stay muted",
@@ -718,32 +726,26 @@ function Journal() {
     if (wanderConsent === "granted") startWander();
     else askWanderConsent();
   }
-  /** Explicit opt-in only: the phone's own narration. */
-  function toLocalGuide() {
-    setGuideMode("local");
-    setWanderStop("");
-    setSeekRevision((v) => v + 1);
-    setEnded(false);
-    setPlaying(true);
+  /** Cut Wander off and hand the turn to the listener; the session stays connected. */
+  function askWander() {
+    wander.interrupt();
+    setLiveMuted(false);
+  }
+  function endVoice() {
+    setWanderStop(userEnded);
   }
   useEffect(() => {
     if (
       story &&
-      !local &&
       wanderConsent === "unknown" &&
       !panel &&
-      !listening &&
       !consentOffered.current
     ) {
       consentOffered.current = true;
       askWanderConsent();
     }
-  }, [story, local, wanderConsent, panel, listening]);
-  // Belt and braces: nothing local may be speaking while Wander is live.
-  useEffect(() => {
-    if (wanderActive) silence();
-  }, [wanderActive]);
-  // A failed or finished session drops to silent text with Retry; never to local speech.
+  }, [story, wanderConsent, panel]);
+  // A failed or finished session drops to silent reading with Retry.
   useEffect(() => {
     if (!wanderActive) return;
     if (wander.phase === "error")
@@ -781,35 +783,21 @@ function Journal() {
   // Keep the newest live caption in view as it streams.
   const followCaptions = useRef(false);
   followCaptions.current = wanderActive;
-  function toggleHandsFree() {
-    if (consent !== "allowed") {
-      offerHandsFree();
-      return;
-    }
-    if (handsFreeEnabled) {
-      handsFree.cancel();
-      setMutedHandsFree(true);
-      setSeekRevision((v) => v + 1);
-    } else setMutedHandsFree(false);
-  }
-  const voiceStatus = {
-    off: "Hands-free off",
-    starting: "Starting microphone…",
-    ready: "Ready for questions",
-    listening: "Listening to your question…",
-    thinking: "Thinking…",
-    answering: "Guide is answering",
-    error: "Hands-free unavailable",
-  }[handsFree.phase];
-  const liveStatus = {
-    off: "Wander is off",
-    connecting: "Connecting to Wander…",
-    listening: liveMuted ? "Mic muted · Wander can't hear you" : "Wander is listening",
-    thinking: "Wander is thinking…",
-    speaking: "Wander is speaking",
-    error: "Wander is unavailable",
-    ended: "Conversation ended",
-  }[wander.phase];
+  const micLabel = !story
+    ? ""
+    : !wanderActive
+      ? "Mic off · reading mode"
+      : liveMuted
+        ? "Mic muted · Wander can't hear you"
+        : {
+            off: "Mic off",
+            connecting: "Connecting to Wander…",
+            listening: "Listening · just talk",
+            thinking: "Wander is thinking…",
+            speaking: "Wander speaking · talk to interrupt",
+            error: "Wander is unavailable",
+            ended: "Conversation ended",
+          }[wander.phase];
   const introText =
     idx === 0
       ? intro
@@ -825,8 +813,6 @@ function Journal() {
   const replayOrigin = useRef<null | {
     time: number;
     line: number;
-    ended: boolean;
-    playing: boolean;
     moving: boolean;
     compass: boolean;
     bearing: number;
@@ -881,14 +867,8 @@ function Journal() {
     const sub = AppState.addEventListener("change", (state) => {
       // iOS permission prompts can briefly make the app inactive.
       if (state === "background") {
-        silence();
-        if (replayOrigin.current) {
-          replayOrigin.current.playing = false;
-          replayOrigin.current.moving = false;
-        }
-        setPlaying(false);
+        if (replayOrigin.current) replayOrigin.current.moving = false;
         setMoving(false);
-        // Listening owns capture shutdown and the result of any pending permission request.
       }
     });
     return () => sub.remove();
@@ -904,115 +884,24 @@ function Journal() {
   useEffect(() => {
     if (progress === 1) setMoving(false);
   }, [progress]);
-  useEffect(() => {
-    if (
-      panel ||
-      listening ||
-      exitPrompt ||
-      busy ||
-      !local ||
-      !playing ||
-      (!story && !atStop)
-    )
-      return;
-    let active = true;
-    speak(story ? stop.lines[line] : introText, () => {
-      if (!active || guideInterrupted.current) return;
-      if (story && line + 1 < stop.lines.length) setLine(line + 1);
-      else {
-        setEnded(true);
-        setPlaying(false);
-      }
-    });
-    return () => {
-      active = false;
-      if (!guideInterrupted.current) silence();
-    };
-  }, [
-    exitPrompt,
-    busy,
-    local,
-    page,
-    story,
-    atStop,
-    line,
-    playing,
-    panel,
-    listening,
-    seek,
-    stop,
-    idx,
-  ]);
-  function openListening(enableMic: boolean) {
-    if (handsFreeEnabled) handsFree.cancel();
-    silence();
-    setMic(enableMic);
-    setListening(true);
-    scroll.current?.scrollTo({ y: 0, animated: false });
-  }
-  function closeListening() {
-    silence();
-    setMic(false);
-    setListening(false);
-  }
-  const askControls = (
-    <>
-      <Button
-        secondary
-        label="Ask guide"
-        icon="message-circle"
-        onPress={() => openListening(false)}
-      />
-      <Round
-        label={
-          story
-            ? handsFreeEnabled
-              ? "Mute hands-free microphone"
-              : "Enable hands-free questions"
-            : "Microphone off. Turn on microphone"
-        }
-        icon={story && handsFreeEnabled ? "mic" : "mic-off"}
-        onPress={story ? toggleHandsFree : () => openListening(true)}
-      />
-    </>
-  );
   function scrub(v: number) {
-    if (v === 1 && time !== 1) {
-      setLine(0);
-      setEnded(false);
-      setPlaying(true);
-    } else if (v < 1) {
-      setPlaying(false);
-      setEnded(false);
-    }
+    if (v === 1 && time !== 1) setLine(0);
     setTime(v);
   }
   function startTravel() {
     setPage("travel");
     setProgress(0);
     setMoving(true);
-    setPlaying(false);
   }
   function arrive() {
     setMoving(false);
     setPage("arrival");
-    setEnded(false);
-    setPlaying(true);
   }
   function enterScene() {
     setPage("scene");
     setTime(0);
     setLine(0);
-    setPlaying(false);
-    setEnded(false);
     setBearing(0);
-  }
-  function toggleAudio() {
-    if (ended) {
-      setLine(0);
-      setEnded(false);
-    }
-    setPlaying(!playing);
   }
   function restart() {
     setReset((v) => v + 1);
@@ -1023,29 +912,21 @@ function Journal() {
     setTransit(false);
     setProgress(0);
     setMoving(false);
-    setPlaying(false);
     setTime(0);
     setReplay(null);
     replayOrigin.current = null;
     setPanel(null);
-    closeListening();
     setCompass(false);
   }
   function back() {
-    if (listening) {
-      closeListening();
-      return;
-    }
     if (panel) {
       setPanel(null);
     } else if (replay !== null) finishReplay();
     else if (scene) {
       setPage("arrival");
-      setPlaying(false);
     } else if (atStop) {
       setPage("travel");
       setProgress(1);
-      setPlaying(false);
     } else if (travel) {
       setPage("directions");
       setMoving(false);
@@ -1054,7 +935,6 @@ function Journal() {
       setStopIndex(0);
       setPage("scene");
       setTime(1);
-      setPlaying(false);
     } else restart();
   }
   useEffect(() => {
@@ -1100,7 +980,6 @@ function Journal() {
     setSaved((prev) => (prev.includes(idx) ? prev : [...prev, idx]));
     if (pendingSave.current !== request) return;
     pendingSave.current = null;
-    setPlaying(false);
     setCompass(false);
     if (idx === 0) {
       setStopIndex(1);
@@ -1163,21 +1042,16 @@ function Journal() {
       replayOrigin.current = {
         time,
         line,
-        ended,
-        playing,
         moving,
         compass,
         bearing: bearingStore.get(),
       };
     setBearing(0);
     setCompass(false);
-    setSeekRevision((v) => v + 1);
     setPanel(null);
     setReplay(i);
     setTime(1);
     setLine(0);
-    setEnded(false);
-    setPlaying(true);
     setMoving(false);
   }
   function finishReplay() {
@@ -1189,10 +1063,8 @@ function Journal() {
     setCompass(prev.compass);
     setBearing(prev.bearing);
     setMoving(prev.moving);
-    setPlaying(prev.playing);
     setTime(prev.time);
     setLine(prev.line);
-    setEnded(prev.ended);
   }
   if (!fonts && !error) return <View style={s.root} />;
   return (
@@ -1256,10 +1128,7 @@ function Journal() {
             <Round
               icon="book-open"
               label="Field journal"
-              onPress={() => {
-                if (listening) closeListening();
-                setPanel("journal");
-              }}
+              onPress={() => setPanel("journal")}
             />
             {!discovery && (
               <Round
@@ -1267,7 +1136,6 @@ function Journal() {
                 label="Exit tour"
                 onPress={() => {
                   setExitPrompt(true);
-                  if (handsFreeEnabled) handsFree.cancel();
                   Alert.alert(
                     "Leave this tour?",
                     "Your saved finds stay in the field journal.",
@@ -1360,20 +1228,10 @@ function Journal() {
               title
             )}
           </Text>
-          {listening ? (
-            <Listening
-              stop={n}
-              onClose={closeListening}
-              mic={mic}
-              onMic={setMic}
-            />
-          ) : showScene ? (
+          {showScene ? (
             <>
               {story && wanderActive ? (
                 <>
-                  <Text accessibilityLiveRegion="polite" style={s.small}>
-                    {liveStatus}
-                  </Text>
                   {wander.transcript ? (
                     <Text style={s.body}>You: {wander.transcript}</Text>
                   ) : null}
@@ -1386,51 +1244,14 @@ function Journal() {
                     </Text>
                   )}
                 </>
-              ) : story && !local ? (
-                <>
-                  <Text accessibilityLiveRegion="polite" style={s.small}>
-                    {wanderStop ||
-                      (wanderConsent === "granted"
-                        ? "Wander paused"
-                        : "Wander is muted · Reading mode")}
-                  </Text>
-                  <Text style={s.quote}>{stop.lines[line]}</Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityHint="Plays recorded narration on this phone instead of Wander"
-                    onPress={toLocalGuide}
-                    style={({ pressed }) => [s.textLink, pressed && s.pressed]}
-                  >
-                    <Feather name="headphones" size={16} color={mint} />
-                    <Text style={[s.small, { color: mint }]}>
-                      Use the local guide instead
-                    </Text>
-                  </Pressable>
-                </>
               ) : story ? (
                 <>
-                  {consent === "allowed" && (
+                  {wanderStop ? (
                     <Text accessibilityLiveRegion="polite" style={s.small}>
-                      {mutedHandsFree ? "Hands-free muted" : voiceStatus}
+                      {wanderStop}
                     </Text>
-                  )}
-                  {handsFreeEnabled && handsFree.phase === "error" && (
-                    <Text style={s.body}>
-                      {handsFree.error || "Use Ask guide to choose a question."}
-                    </Text>
-                  )}
-                  {handsFreeEnabled && (busy || ended) && handsFree.text ? (
-                    <Text style={s.body}>You: {handsFree.text}</Text>
                   ) : null}
-                  <Text style={s.quote}>
-                    {handsFreeEnabled &&
-                    (handsFree.phase === "answering" || ended) &&
-                    handsFree.answer
-                      ? handsFree.answer
-                      : busy
-                        ? ""
-                        : stop.lines[line]}
-                  </Text>
+                  <Text style={s.quote}>{stop.lines[line]}</Text>
                 </>
               ) : (
                 <>
@@ -1574,23 +1395,6 @@ function Journal() {
           ) : atStop ? (
             <>
               <Text style={s.body}>{introText}</Text>
-              {local && (
-                <>
-                  <View style={s.inline}>{askControls}</View>
-                  <Button
-                    secondary
-                    label={
-                      ended
-                        ? "Replay introduction"
-                        : playing
-                          ? "Pause introduction"
-                          : "Resume introduction"
-                    }
-                    icon={playing ? "pause" : "play"}
-                    onPress={toggleAudio}
-                  />
-                </>
-              )}
             </>
           ) : (
             <>
@@ -1602,16 +1406,14 @@ function Journal() {
                 secondary
                 label="Open field journal"
                 icon="book-open"
-                onPress={() => {
-                  if (listening) closeListening();
-                  setPanel("journal");
-                }}
+                onPress={() => setPanel("journal")}
               />
             </>
           )}
         </ScrollView>
-        {story && !listening && (
+        {story && (
           <View style={s.storyFooter}>
+            <MicStatus label={micLabel} live={micLive} bars={meterBars} />
             <View style={s.inline}>
               {stop.lines.map((_, i) => (
                 <Pressable
@@ -1620,12 +1422,7 @@ function Journal() {
                   accessibilityLabel={"Seek to caption " + (i + 1)}
                   accessibilityState={{ selected: line === i }}
                   style={s.segment}
-                  onPress={() => {
-                    setLine(i);
-                    setSeekRevision((v) => v + 1);
-                    if (ended) setPlaying(true);
-                    setEnded(false);
-                  }}
+                  onPress={() => setLine(i)}
                 >
                   <View
                     style={[
@@ -1643,32 +1440,34 @@ function Journal() {
                   icon={liveMuted ? "mic-off" : "mic"}
                   onPress={() => setLiveMuted((v) => !v)}
                 />
-                <Round
-                  label="Interrupt Wander"
-                  icon="stop-circle"
-                  onPress={wander.interrupt}
-                />
                 <View style={{ flex: 1 }}>
                   <Button
                     secondary
-                    label="Local guide"
-                    icon="headphones"
-                    onPress={toLocalGuide}
+                    label="Ask Wander"
+                    icon="message-circle"
+                    onPress={askWander}
                   />
                 </View>
+                <Round
+                  label="End voice guide"
+                  icon="phone-off"
+                  onPress={endVoice}
+                />
                 <Round
                   label="Revisit present"
                   icon="rewind"
                   onPress={() => scrub(0)}
                 />
               </View>
-            ) : !local ? (
+            ) : (
               <View style={s.inline}>
                 <View style={{ flex: 1 }}>
                   <Button
                     secondary
                     label={
-                      wanderConsent === "granted" ? "Retry Wander" : "Start Wander"
+                      wanderConsent === "granted" && wanderStop !== userEnded
+                        ? "Retry Wander"
+                        : "Start Wander"
                     }
                     icon="radio"
                     onPress={retryWander}
@@ -1680,31 +1479,6 @@ function Journal() {
                   onPress={() => scrub(0)}
                 />
               </View>
-            ) : (
-            <View style={s.inline}>
-              <Round
-                label={
-                  ended
-                    ? "Replay narration"
-                    : playing
-                      ? "Pause narration"
-                      : "Play narration"
-                }
-                icon={ended ? "rotate-ccw" : playing ? "pause" : "play"}
-                onPress={toggleAudio}
-              />
-              {askControls}
-              <Round
-                label="Switch to Wander live guide"
-                icon="radio"
-                onPress={retryWander}
-              />
-              <Round
-                label="Revisit present"
-                icon="rewind"
-                onPress={() => scrub(0)}
-              />
-            </View>
             )}
           </View>
         )}
@@ -1715,7 +1489,7 @@ function Journal() {
             paddingBottom: Math.max(12, inset.bottom),
           }}
         >
-          {listening ? null : replay !== null ? (
+          {replay !== null ? (
             <Button
               label="Return to journal"
               icon="book-open"
@@ -1954,6 +1728,17 @@ const s = StyleSheet.create({
   },
   storyContent: { paddingTop: 8, paddingBottom: 8 },
   storyFooter: { paddingHorizontal: 16, flexShrink: 0 },
+  micStatus: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 32,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: rule,
+  },
+  meter: { flexDirection: "row", alignItems: "flex-end", gap: 2, height: 16 },
+  meterBar: { width: 3, borderRadius: 2, backgroundColor: rule },
   textLink: {
     minHeight: 48,
     flexDirection: "row",

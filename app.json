@@ -11,13 +11,12 @@
       [
         "expo-audio",
         {
-          "microphonePermission": "Allow Waywhim to use your microphone for guide questions. If you choose Talk to Wander, your voice is streamed to ElevenLabs for a live conversation while it is on. With the local guide's hands-free option, speech clips go over the local network to the demo Mac for transcription and are not saved."
+          "microphonePermission": "Allow Waywhim to use your microphone to talk to Wander, the live guide. While Wander is on, your voice is streamed to ElevenLabs over the internet for the conversation. Muting the mic stops it."
         }
       ]
     ],
     "ios": {
       "infoPlist": {
-        "NSLocalNetworkUsageDescription": "Connect to the demo Mac to transcribe your hands-free guide questions.",
         "NSLocationWhenInUseUsageDescription": "Allow Waywhim to access your location to show compass direction while exploring a scene."
       }
     },
