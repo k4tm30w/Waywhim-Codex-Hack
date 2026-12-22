@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Waywhim scene</title>
+<style>
+  * { box-sizing: border-box }
+  html, body, #world { width: 100%; height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none }
+  #world { position: relative; isolation: isolate; touch-action: none; cursor: grab;
+    background: radial-gradient(ellipse at 53% 52%, #172447 0%, #101831 34%, #070d1d 77%) }
+  #world:active { cursor: grabbing }
+  #world canvas, #poster { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none }
+  #poster { display: none; background: center/cover no-repeat }
+  #world.fallback #poster { display: block }
+  #world .ink { pointer-events: none }
+</style>
+</head>
+<body>
+<div id="world"><div id="poster"></div></div>
+<script>
+  // Same protocol as World.tsx: initial state in __waywhimInitial, updates via __updateWaywhim,
+  // and string messages out through a ReactNativeWebView-shaped shim (here: postMessage to the page).
+  (function () {
+    var q = new URLSearchParams(location.search);
+    var stop = q.get('stop') === '1' ? 1 : 0;
+    var num = function (k, d) { var v = Number(q.get(k)); return Number.isFinite(v) && q.has(k) ? v : d; };
+    window.__waywhimInitial = {
+      stop: stop,
+      follow: q.get('follow') !== '0',
+      progress: Math.max(0, Math.min(1, num('progress', 1))),
+      heading: null,
+      cue: Math.max(0, Math.min(3, Math.floor(num('cue', 0)))),
+    };
+    document.getElementById('poster').style.backgroundImage =
+      "url('posters/" + (stop === 1 ? 'nightPoster' : 'racePoster') + ".jpg')";
+    window.ReactNativeWebView = {
+      postMessage: function (m) { if (parent !== window) parent.postMessage({ waywhim: String(m) }, '*'); },
+    };
+    addEventListener('message', function (e) {
+      if (e.source !== parent || !e.data || typeof e.data.waywhimState !== 'object') return;
+      if (window.__updateWaywhim) window.__updateWaywhim(e.data.waywhimState);
+    });
+  })();
+</script>
+<script src="world.js"></script>
+</body>
+</html>

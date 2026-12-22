@@ -1,6 +1,12 @@
 # Waywhim
 
-A mobile tour prototype featuring Farrer Park's former racecourse and New World amusement park.
+Waywhim is a self-guided walking tour that brings Singapore’s lost landmarks back to life. In Little India, slide from today’s streets into the 1843 Farrer Park racecourse or the bright lights of New World. Turn to follow the horses and ask Wander, your AI guide, questions as you explore.
+
+[Explore the live 3D preview](https://waywhim-little-india.mr-un0rth0d0xy.chatgpt.site) · [Download the cover](docs/cover.png)
+
+![Waywhim at Farrer Park](docs/cover.png)
+
+The browser preview in `web/` uses recorded narration. To try live conversations with Wander, run the mobile app and configure the agent as described below.
 
 ## Setup
 
