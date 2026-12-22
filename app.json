@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Waywhim",
+    "slug": "waywhim",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "plugins": [
+      "expo-status-bar",
+      "expo-font",
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Allow Waywhim to use your microphone for guide questions. If you choose Talk to Wander, your voice is streamed to ElevenLabs for a live conversation while it is on. With the local guide's hands-free option, speech clips go over the local network to the demo Mac for transcription and are not saved."
+        }
+      ]
+    ],
+    "ios": {
+      "infoPlist": {
+        "NSLocalNetworkUsageDescription": "Connect to the demo Mac to transcribe your hands-free guide questions.",
+        "NSLocationWhenInUseUsageDescription": "Allow Waywhim to access your location to show compass direction while exploring a scene."
+      }
+    },
+    "android": {
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
+      ]
+    }
+  }
+}
